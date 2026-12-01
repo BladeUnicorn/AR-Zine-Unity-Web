@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 
-<title>Winston's Manifesto</title>
+<title>Winston’s Manifesto</title>
 
 <style>
 * {
@@ -93,6 +93,8 @@ body {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   z-index: 10;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
 }
 
 #controls.compact .extra {
@@ -155,6 +157,18 @@ input[type="range"] {
   overflow-wrap: anywhere;
 }
 
+#pattern-status {
+  margin-top: 8px;
+  padding: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 8px;
+  color: #ddd;
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 #loading {
   position: fixed;
   inset: 0;
@@ -184,6 +198,9 @@ input[type="range"] {
 #loading-text {
   font-size: 12px;
   color: #aaa;
+  text-align: center;
+  padding: 0 20px;
+  overflow-wrap: anywhere;
 }
 
 #progress-track {
@@ -236,7 +253,7 @@ input[type="range"] {
 <canvas id="debug"></canvas>
 
 <div id="loading">
-  <div id="loading-title">Winston's Manifesto</div>
+  <div id="loading-title">Winston’s Manifesto</div>
   <div id="loading-text">Loading Unity...</div>
   <div id="progress-track">
     <div id="progress-fill"></div>
@@ -276,6 +293,17 @@ input[type="range"] {
       It is not yet anchored to the real floor.
     </p>
 
+    <label>Pattern Tracking</label>
+
+    <div class="row">
+      <button id="startPattern">Start Pattern Scan</button>
+      <button id="restartPattern" disabled>Restart Scan</button>
+    </div>
+
+    <div id="pattern-status">
+      Pattern tracking not started.
+    </div>
+
   </div>
 
   <div id="status">Initializing...</div>
@@ -307,9 +335,23 @@ const debugCanvas = document.getElementById("debug");
 const controls = document.getElementById("controls");
 const floorSlider = document.getElementById("floorSlider");
 const floorValue = document.getElementById("floorValue");
+const patternStatus = document.getElementById("pattern-status");
+
+const startPatternButton = document.getElementById("startPattern");
+const restartPatternButton = document.getElementById("restartPattern");
 
 window.ARFishingUnity = null;
 window.ARFishingUnityLoaded = false;
+window.ManifestoOpenCVScriptLoaded = false;
+window.ManifestoOpenCVScriptError = "";
+window.ManifestoPatternRequested = false;
+
+let opencvLoading = false;
+let opencvLoaded = false;
+let patternScriptLoading = false;
+let patternScriptLoaded = false;
+let patternStartPromise = null;
+let unityLoadStarted = false;
 
 config.webglContextAttributes = {
   alpha: false,
@@ -383,39 +425,273 @@ function unityReady(instance) {
 
   window.dispatchEvent(new Event("ARFishingUnityReady"));
 
-  console.log("AR Fishing Rod Unity initialized.");
+  console.log("[Manifesto] Unity initialized.");
 }
 
 function unityFailed(error) {
   const message = error && error.message ? error.message : String(error);
 
-  loadingText.textContent = "Unity failed to load.";
+  loadingText.textContent = "Unity failed: " + message;
   setStatus("Unity load error: " + message);
 
-  console.error("Unity load failed:", error);
+  console.error("[Manifesto] Unity load failed:", error);
 }
 
 function loadUnity() {
-  const script = document.createElement("script");
+  if (unityLoadStarted) return;
+  unityLoadStarted = true;
 
+  const script = document.createElement("script");
   script.src = loaderUrl;
 
   script.onload = function() {
+    if (typeof createUnityInstance !== "function") {
+      unityFailed(new Error("createUnityInstance is unavailable."));
+      return;
+    }
+
     createUnityInstance(unityCanvas, config, function(progress) {
       const percent = Math.round(progress * 100);
 
       progressFill.style.width = percent + "%";
-      loadingText.textContent = "Loading Unity: " + percent + "%";
+      loadingText.textContent =
+        "Loading Unity: " + percent + "%";
     })
     .then(unityReady)
     .catch(unityFailed);
   };
 
   script.onerror = function() {
-    unityFailed(new Error("Failed to load Unity loader script."));
+    unityFailed(
+      new Error("Failed to load Unity loader script.")
+    );
   };
 
   document.body.appendChild(script);
+}
+
+function loadScript(url) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = url;
+    script.async = true;
+
+    script.onload = function() {
+      resolve();
+    };
+
+    script.onerror = function() {
+      reject(new Error("Failed to load " + url));
+    };
+
+    document.body.appendChild(script);
+  });
+}
+
+function hasRunningCamera() {
+  return video &&
+    video.readyState >= 2 &&
+    video.videoWidth > 0 &&
+    video.videoHeight > 0 &&
+    video.srcObject != null;
+}
+
+async function waitForCamera() {
+  const startTime = performance.now();
+
+  while (!hasRunningCamera()) {
+    if (performance.now() - startTime > 30000) {
+      throw new Error(
+        "Camera is not ready. Press Start Camera first."
+      );
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
+
+async function loadOpenCVOnly() {
+  if (opencvLoaded)
+    return;
+
+  if (opencvLoading) {
+    while (opencvLoading)
+      await new Promise(resolve => setTimeout(resolve, 100));
+
+    if (opencvLoaded) return;
+  }
+
+  opencvLoading = true;
+
+  try {
+    await loadScript("./opencv.js");
+
+    opencvLoaded = true;
+    window.ManifestoOpenCVScriptLoaded = true;
+
+    console.log("[Manifesto] OpenCV.js script loaded.");
+  }
+  finally {
+    opencvLoading = false;
+  }
+}
+
+async function loadPatternScriptOnly() {
+  if (patternScriptLoaded)
+    return;
+
+  if (patternScriptLoading) {
+    while (patternScriptLoading)
+      await new Promise(resolve => setTimeout(resolve, 100));
+
+    if (patternScriptLoaded) return;
+  }
+
+  patternScriptLoading = true;
+
+  try {
+    await loadScript("./pattern-tracker.js");
+
+    patternScriptLoaded = true;
+    console.log("[Manifesto] Pattern tracker script loaded.");
+  }
+  finally {
+    patternScriptLoading = false;
+  }
+}
+
+async function startPatternTracking() {
+  if (patternStartPromise)
+    return patternStartPromise;
+
+  patternStartPromise = (async () => {
+    if (!window.ARFishingUnityLoaded)
+      throw new Error("Unity is not ready.");
+
+    if (!hasRunningCamera())
+      throw new Error("Start Camera first.");
+
+    window.ManifestoPatternRequested = true;
+    startPatternButton.disabled = true;
+    startPatternButton.textContent = "Loading Patterns...";
+
+    await waitForCamera();
+    await loadOpenCVOnly();
+    await loadPatternScriptOnly();
+
+    if (window.ManifestoPatternTracker &&
+        typeof window.ManifestoPatternTracker.start === "function") {
+      await window.ManifestoPatternTracker.start();
+    }
+
+    restartPatternButton.disabled = false;
+    startPatternButton.textContent = "Pattern Scan Started";
+
+    console.log("[Manifesto] Pattern tracking requested.");
+  })();
+
+  try {
+    await patternStartPromise;
+  }
+  catch (error) {
+    const message = error && error.message
+      ? error.message
+      : String(error);
+
+    window.ManifestoOpenCVScriptError = message;
+
+    console.error(
+      "[Manifesto] Pattern tracking start failed:",
+      error
+    );
+
+    startPatternButton.disabled = false;
+    startPatternButton.textContent = "Start Pattern Scan";
+    updatePatternStatus();
+  }
+  finally {
+    patternStartPromise = null;
+  }
+}
+
+function restartPatternTracking() {
+  if (!window.ManifestoPatternTracker) {
+    startPatternTracking();
+    return;
+  }
+
+  if (typeof window.ManifestoPatternTracker.restart === "function") {
+    window.ManifestoPatternTracker.restart();
+    console.log("[Manifesto] Pattern scan restarted.");
+  }
+  else {
+    console.warn("[Manifesto] Restart method is unavailable.");
+  }
+}
+
+function updatePatternStatus() {
+  const data = window.ManifestoPatternStatus;
+
+  if (!window.ManifestoPatternRequested && !data) {
+    patternStatus.textContent =
+      "Pattern tracking: Not started" +
+      "\nUnity: " +
+      (window.ARFishingUnityLoaded ? "Ready" : "Loading") +
+      "\nCamera: " +
+      (hasRunningCamera() ? "Ready" : "Not started") +
+      "\nPress Start Pattern Scan after starting the camera.";
+
+    return;
+  }
+
+  if (!data) {
+    patternStatus.textContent =
+      "OpenCV script: " +
+      (opencvLoaded ? "Loaded" : "Loading") +
+      "\nPattern tracker: Waiting" +
+      "\nCamera: " +
+      (hasRunningCamera() ? "Ready" : "Not ready") +
+      (window.ManifestoOpenCVScriptError
+        ? "\nError: " + window.ManifestoOpenCVScriptError
+        : "");
+
+    return;
+  }
+
+  const opencvText = data.opencvReady ? "Ready" : "Waiting";
+  const targetText = (data.targetsLoaded || 0) + "/8";
+  const videoText = data.videoReady ? "Ready" : "Waiting";
+  const scannerText = data.ready ? "Running" : "Waiting";
+
+  const detections =
+    Array.isArray(data.detections) && data.detections.length
+      ? data.detections.join(", ")
+      : "None";
+
+  const candidates = Number.isFinite(data.candidateCount)
+    ? data.candidateCount
+    : 0;
+
+  const scans = Number.isFinite(data.scanCount)
+    ? data.scanCount
+    : 0;
+
+  let message =
+    "OpenCV: " + opencvText +
+    "\nPNG Targets: " + targetText +
+    "\nCamera: " + videoText +
+    "\nPattern Scanner: " + scannerText +
+    "\nScans: " + scans +
+    "\nCandidates: " + candidates +
+    "\nDetected Pages: " + detections;
+
+  const error = data.lastError ||
+    window.ManifestoOpenCVScriptError;
+
+  if (error)
+    message += "\nError: " + error;
+
+  patternStatus.textContent = message;
 }
 
 function initializeControls() {
@@ -427,7 +703,10 @@ function initializeControls() {
     updateFloorLabel(this.value);
 
     try {
-      localStorage.setItem("ARFishingFloorHeight", this.value);
+      localStorage.setItem(
+        "ARFishingFloorHeight",
+        this.value
+      );
     }
     catch (error) {
       console.warn("Could not save floor height:", error);
@@ -435,6 +714,14 @@ function initializeControls() {
 
     sendFloorHeight();
   });
+
+  startPatternButton.addEventListener(
+    "click", startPatternTracking
+  );
+
+  restartPatternButton.addEventListener(
+    "click", restartPatternTracking
+  );
 }
 
 window.addEventListener("resize", resizeDebugCanvas);
@@ -443,7 +730,10 @@ window.addEventListener("orientationchange", () => {
   resizeDebugCanvas();
 });
 
-window.addEventListener("ARFishingUnityReady", sendFloorHeight);
+window.addEventListener(
+  "ARFishingUnityReady",
+  sendFloorHeight
+);
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden)
@@ -452,12 +742,20 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("pagehide", () => {
   window.ARFishingPageHidden = true;
+
+  if (window.ManifestoPatternTracker &&
+      typeof window.ManifestoPatternTracker.stop === "function") {
+    window.ManifestoPatternTracker.stop();
+  }
 });
 
 loadSavedSettings();
 initializeControls();
 resizeDebugCanvas();
 loadUnity();
+
+setInterval(updatePatternStatus, 500);
+updatePatternStatus();
 </script>
 
 <script type="module" src="./hand-tracking.js"></script>
