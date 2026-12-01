@@ -284,16 +284,16 @@ input[type="range"] {
 
 <script>
 const buildUrl = "Build";
-const loaderUrl = buildUrl + "/AR_Zine.loader.js";
+const loaderUrl = buildUrl + "/{{{ LOADER_FILENAME }}}";
 
 const config = {
-  dataUrl: buildUrl + "/AR_Zine.data.unityweb",
-  frameworkUrl: buildUrl + "/AR_Zine.framework.js.unityweb",
-  codeUrl: buildUrl + "/AR_Zine.wasm.unityweb",
+  dataUrl: buildUrl + "/{{{ DATA_FILENAME }}}",
+  frameworkUrl: buildUrl + "/{{{ FRAMEWORK_FILENAME }}}",
+  codeUrl: buildUrl + "/{{{ CODE_FILENAME }}}",
   streamingAssetsUrl: "StreamingAssets",
-  companyName: "BladeUnicorn",
-  productName: "Winston’s Manifesto",
-  productVersion: "0.1.0"
+  companyName: {{{ JSON.stringify(COMPANY_NAME) }}},
+  productName: {{{ JSON.stringify(PRODUCT_NAME) }}},
+  productVersion: {{{ JSON.stringify(PRODUCT_VERSION) }}}
 };
 
 const status = document.getElementById("status");
