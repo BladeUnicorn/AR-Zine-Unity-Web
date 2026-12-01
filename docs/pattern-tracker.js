@@ -6,8 +6,6 @@
     patternFolder: "./patterns/",
     patternCount: 8,
     printedWidthsMeters: [
-      0.10, 0.10, 0.10, 0.10,
-      0.10, 0.10, 0.10, 0.10
       0.15, 0.15, 0.15, 0.15,
       0.15, 0.15, 0.15, 0.15
     ],
