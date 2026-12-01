@@ -4,34 +4,27 @@
 
   const config = {
     patternFolder: "./patterns/",
-    patternExtension: ".png",
     patternCount: 8,
-
-    targetWidth: 64,
-    targetHeight: 128,
-
-    scanWidth: 480,
-    scanIntervalMs: 300,
-    minimumAreaRatio: 0.025,
-    maximumAreaRatio: 0.95,
-    minimumAspect: 0.65,
-    maximumAspect: 5.5,
-
-    maximumMatchError: 0.25,
-    minimumMatchMargin: 0.025,
-
     printedWidthsMeters: [
       0.10, 0.10, 0.10, 0.10,
       0.10, 0.10, 0.10, 0.10
+      0.15, 0.15, 0.15, 0.15,
+      0.15, 0.15, 0.15, 0.15
     ],
-
+    targetWidth: 48,
+    targetHeight: 96,
+    scanWidth: 240,
+    scanIntervalMs: 1200,
+    maxCandidates: 4,
+    maxContoursToInspect: 180,
+    minimumAreaRatio: 0.035,
+    maximumMatchError: 0.27,
+    minimumMatchMargin: 0,
     verticalFovDegrees: 60,
     mirrorVideo: false,
-
     unityObject: "PatternTrackingSystem",
     unityMethod: "ReceivePatternPose",
-
-    maxCandidates: 24,
+    manualScanStart: true,
     debug: true
   };
 
@@ -43,7 +36,10 @@
     scanCount: 0,
     candidateCount: 0,
     detections: [],
-    lastError: ""
+    lastError: "",
+    stage: "Not started",
+    scanning: false,
+    lastScanDurationMs: 0
   };
 
   window.ManifestoPatternStatus = state;
@@ -53,13 +49,17 @@
   let canvas = null;
   let context = null;
   let targets = [];
-  let running = false;
-  let lastScan = 0;
-  let lastSent = new Map();
+  let initialized = false;
+  let initializing = null;
+  let scanning = false;
+  let scanTimer = null;
+  let scanBusy = false;
+
+  const lastSeen = new Map();
 
   function log(...args) {
     if (config.debug)
-      console.log("[ManifestoPattern]", ...args);
+      console.log("[PatternTracker]", ...args);
   }
 
   function delay(ms) {
@@ -67,13 +67,16 @@
   }
 
   async function waitForOpenCV() {
-    for (let attempt = 0; attempt < 200; attempt++) {
+    state.stage = "Initializing OpenCV";
+
+    for (let i = 0; i < 300; i++) {
       let module = window.cv;
 
       if (module && typeof module.then === "function")
         module = await module;
 
-      if (module && typeof module.Mat === "function" &&
+      if (module &&
+          typeof module.Mat === "function" &&
           typeof module.findContours === "function" &&
           typeof module.getPerspectiveTransform === "function") {
         return module;
@@ -82,7 +85,7 @@
       await delay(100);
     }
 
-    throw new Error("OpenCV.js initialization timeout");
+    throw new Error("OpenCV initialization timeout");
   }
 
   function loadImage(url) {
@@ -90,142 +93,138 @@
       const image = new Image();
 
       image.onload = () => resolve(image);
-      image.onerror = () => reject(
-        new Error("Cannot load pattern: " + url)
-      );
+      image.onerror = () =>
+        reject(new Error("Cannot load: " + url));
 
       image.src = url;
     });
   }
 
   async function loadTargets() {
-    const imageCanvas = document.createElement("canvas");
+    state.stage = "Loading PNG patterns";
 
-    imageCanvas.width = config.targetWidth;
-    imageCanvas.height = config.targetHeight;
+    const targetCanvas = document.createElement("canvas");
+    targetCanvas.width = config.targetWidth;
+    targetCanvas.height = config.targetHeight;
 
-    const imageContext = imageCanvas.getContext("2d", {
+    const ctx = targetCanvas.getContext("2d", {
       willReadFrequently: true
     });
 
-    targets = [];
+    const result = [];
 
     for (let id = 1; id <= config.patternCount; id++) {
-      const filename =
-        "Page_" + id + config.patternExtension;
-
       const image = await loadImage(
-        config.patternFolder + filename
+        config.patternFolder + "Page_" + id + ".png"
       );
 
-      imageContext.clearRect(
+      ctx.clearRect(
         0, 0,
         config.targetWidth,
         config.targetHeight
       );
 
-      imageContext.drawImage(
+      ctx.drawImage(
         image, 0, 0,
         config.targetWidth,
         config.targetHeight
       );
 
-      const pixels = imageContext.getImageData(
+      const pixels = ctx.getImageData(
         0, 0,
         config.targetWidth,
         config.targetHeight
       ).data;
 
-      targets.push({
+      result.push({
         id,
         pixels: new Uint8ClampedArray(pixels)
       });
 
-      state.targetsLoaded = targets.length;
-      log("Loaded", filename);
+      state.targetsLoaded = result.length;
+      await delay(0);
     }
+
+    targets = result;
   }
 
   function findVideo() {
-    const all = document.querySelectorAll("video");
+    const preferred = document.getElementById("camera");
 
-    for (const v of all) {
-      if (v.readyState >= 2 &&
-          v.videoWidth > 0 &&
-          v.videoHeight > 0) {
-        return v;
-      }
+    if (preferred &&
+        preferred.videoWidth > 0 &&
+        preferred.videoHeight > 0 &&
+        preferred.readyState >= 2) {
+      return preferred;
     }
 
-    return null;
+    return [...document.querySelectorAll("video")].find(v =>
+      v.videoWidth > 0 &&
+      v.videoHeight > 0 &&
+      v.readyState >= 2
+    ) || null;
   }
 
   async function waitForVideo() {
-    for (;;) {
+    state.stage = "Waiting for camera";
+
+    for (let i = 0; i < 120; i++) {
       const found = findVideo();
 
       if (found)
         return found;
 
-      if (!running)
-        throw new Error("Tracker stopped");
-
       await delay(250);
     }
+
+    throw new Error("Camera video is not available");
   }
 
-  function getUnity() {
+  function sendToUnity(pose) {
     const unity = window.ARFishingUnity;
 
-    if (unity &&
-        typeof unity.SendMessage === "function") {
-      return unity;
+    if (!unity ||
+        typeof unity.SendMessage !== "function")
+      return;
+
+    try {
+      unity.SendMessage(
+        config.unityObject,
+        config.unityMethod,
+        JSON.stringify(pose)
+      );
     }
-
-    return null;
-  }
-
-  function sendPose(pose) {
-    const unity = getUnity();
-
-    if (!unity)
-      return false;
-
-    unity.SendMessage(
-      config.unityObject,
-      config.unityMethod,
-      JSON.stringify(pose)
-    );
-
-    return true;
+    catch (error) {
+      state.lastError = "Unity message: " + error;
+    }
   }
 
   function distance(a, b) {
     return Math.hypot(a.x - b.x, a.y - b.y);
   }
 
-  function polygonArea(points) {
-    let value = 0;
+  function area(points) {
+    let result = 0;
 
     for (let i = 0; i < 4; i++) {
       const a = points[i];
       const b = points[(i + 1) % 4];
 
-      value += a.x * b.y - b.x * a.y;
+      result += a.x * b.y - b.x * a.y;
     }
 
-    return Math.abs(value) * 0.5;
+    return Math.abs(result) * 0.5;
   }
 
   function orderCorners(points) {
     const sums = points.map(p => p.x + p.y);
-    const differences = points.map(p => p.x - p.y);
+    const diffs = points.map(p => p.x - p.y);
 
     const indices = [
       sums.indexOf(Math.min(...sums)),
-      differences.indexOf(Math.max(...differences)),
+      diffs.indexOf(Math.max(...diffs)),
       sums.indexOf(Math.max(...sums)),
-      differences.indexOf(Math.min(...differences))
+      diffs.indexOf(Math.min(...diffs))
     ];
 
     if (new Set(indices).size !== 4)
@@ -234,71 +233,41 @@
     return indices.map(i => points[i]);
   }
 
-  function isCandidate(points, width, height) {
-    const area = polygonArea(points);
-    const areaRatio = area / (width * height);
-
-    if (areaRatio < config.minimumAreaRatio ||
-        areaRatio > config.maximumAreaRatio)
-      return false;
-
-    const top = distance(points[0], points[1]);
-    const bottom = distance(points[3], points[2]);
-    const left = distance(points[0], points[3]);
-    const right = distance(points[1], points[2]);
-
-    const w = (top + bottom) * 0.5;
-    const h = (left + right) * 0.5;
-
-    if (w < 18 || h < 25)
-      return false;
-
-    const ratio = h / w;
-
-    return ratio >= config.minimumAspect &&
-      ratio <= config.maximumAspect;
-  }
-
-  function getCandidates(gray) {
-    const blurred = new cv.Mat();
+  function findCandidates(gray) {
     const edges = new cv.Mat();
-    const hierarchy = new cv.Mat();
     const contours = new cv.MatVector();
+    const hierarchy = new cv.Mat();
 
-    const kernel = cv.getStructuringElement(
-      cv.MORPH_RECT,
-      new cv.Size(5, 5)
-    );
-
-    const raw = [];
+    const result = [];
 
     try {
-      cv.GaussianBlur(
-        gray, blurred,
-        new cv.Size(5, 5),
-        0, 0,
-        cv.BORDER_DEFAULT
-      );
-
-      cv.Canny(blurred, edges, 50, 140);
-
-      cv.morphologyEx(
-        edges, edges,
-        cv.MORPH_CLOSE,
-        kernel
-      );
+      cv.Canny(gray, edges, 75, 160);
 
       cv.findContours(
-        edges, contours, hierarchy,
-        cv.RETR_LIST,
+        edges,
+        contours,
+        hierarchy,
+        cv.RETR_EXTERNAL,
         cv.CHAIN_APPROX_SIMPLE
       );
 
-      for (let i = 0; i < contours.size(); i++) {
+      const limit = Math.min(
+        contours.size(),
+        config.maxContoursToInspect
+      );
+
+      for (let i = 0; i < limit; i++) {
         const contour = contours.get(i);
         const approx = new cv.Mat();
 
         try {
+          const contourArea = cv.contourArea(contour);
+
+          if (contourArea <
+              gray.cols * gray.rows *
+              config.minimumAreaRatio)
+            continue;
+
           const perimeter = cv.arcLength(contour, true);
 
           cv.approxPolyDP(
@@ -319,66 +288,67 @@
             points.push({ x: p[0], y: p[1] });
           }
 
-          const ordered = orderCorners(points);
+          const corners = orderCorners(points);
 
-          if (!ordered ||
-              !isCandidate(
-                ordered,
-                gray.cols,
-                gray.rows
-              ))
+          if (!corners)
             continue;
 
-          raw.push({
-            corners: ordered,
-            area: polygonArea(ordered)
+          const w = (
+            distance(corners[0], corners[1]) +
+            distance(corners[2], corners[3])
+          ) * 0.5;
+
+          const h = (
+            distance(corners[1], corners[2]) +
+            distance(corners[3], corners[0])
+          ) * 0.5;
+
+          if (w < 12 || h < 20)
+            continue;
+
+          const aspect = h / w;
+
+          if (aspect < 0.6 || aspect > 5.5)
+            continue;
+
+          result.push({
+            corners,
+            area: area(corners)
           });
         }
         finally {
-          contour.delete();
           approx.delete();
+          contour.delete();
         }
       }
     }
     finally {
-      blurred.delete();
       edges.delete();
-      hierarchy.delete();
       contours.delete();
-      kernel.delete();
+      hierarchy.delete();
     }
 
-    raw.sort((a, b) => b.area - a.area);
+    result.sort((a, b) => b.area - a.area);
 
     const unique = [];
 
-    for (const item of raw) {
+    for (const candidate of result) {
       const center = {
-        x: item.corners.reduce(
+        x: candidate.corners.reduce(
           (sum, p) => sum + p.x, 0
         ) / 4,
-        y: item.corners.reduce(
+        y: candidate.corners.reduce(
           (sum, p) => sum + p.y, 0
         ) / 4
       };
 
-      const duplicate = unique.some(previous => {
-        const near = distance(
-          center,
-          previous.center
-        ) < 18;
+      if (unique.some(old =>
+        distance(old.center, center) < 12 &&
+        Math.abs(old.area - candidate.area) /
+        Math.max(old.area, candidate.area) < 0.25
+      )) continue;
 
-        const similarArea =
-          Math.abs(item.area - previous.area) /
-          Math.max(item.area, previous.area) < 0.20;
-
-        return near && similarArea;
-      });
-
-      if (duplicate)
-        continue;
-
-      unique.push({ ...item, center });
+      unique.push({ ...candidate, center });
 
       if (unique.length >= config.maxCandidates)
         break;
@@ -387,16 +357,16 @@
     return unique;
   }
 
-  function warpImage(source, corners) {
+  function warpCandidate(source, corners) {
     const w = config.targetWidth;
     const h = config.targetHeight;
 
-    const sourcePoints = cv.matFromArray(
+    const from = cv.matFromArray(
       4, 1, cv.CV_32FC2,
       corners.flatMap(p => [p.x, p.y])
     );
 
-    const destinationPoints = cv.matFromArray(
+    const to = cv.matFromArray(
       4, 1, cv.CV_32FC2,
       [
         0, 0,
@@ -406,18 +376,14 @@
       ]
     );
 
-    const transform = cv.getPerspectiveTransform(
-      sourcePoints,
-      destinationPoints
-    );
-
+    const H = cv.getPerspectiveTransform(from, to);
     const output = new cv.Mat();
 
     try {
       cv.warpPerspective(
         source,
         output,
-        transform,
+        H,
         new cv.Size(w, h),
         cv.INTER_LINEAR,
         cv.BORDER_CONSTANT,
@@ -427,26 +393,26 @@
       return new Uint8ClampedArray(output.data);
     }
     finally {
-      sourcePoints.delete();
-      destinationPoints.delete();
-      transform.delete();
       output.delete();
+      H.delete();
+      from.delete();
+      to.delete();
     }
   }
 
-  function pixelError(a, b, rotate180) {
+  function comparePixels(a, b, flipped) {
     const w = config.targetWidth;
     const h = config.targetHeight;
+
     let total = 0;
     let count = 0;
 
-    for (let y = 4; y < h - 4; y += 3) {
-      for (let x = 4; x < w - 4; x += 3) {
+    for (let y = 3; y < h - 3; y += 3) {
+      for (let x = 3; x < w - 3; x += 3) {
         const i = (y * w + x) * 4;
 
-        const tx = rotate180 ? w - 1 - x : x;
-        const ty = rotate180 ? h - 1 - y : y;
-
+        const tx = flipped ? w - 1 - x : x;
+        const ty = flipped ? h - 1 - y : y;
         const j = (ty * w + tx) * 4;
 
         total += Math.abs(a[i] - b[j]);
@@ -461,40 +427,40 @@
 
   function classify(pixels) {
     let best = null;
-    let secondError = Infinity;
+    let secondBest = Infinity;
 
     for (const target of targets) {
       for (const flipped of [false, true]) {
-        const error = pixelError(
+        const error = comparePixels(
           pixels,
           target.pixels,
           flipped
         );
 
         if (!best || error < best.error) {
-          secondError = best ? best.error : Infinity;
-
+          secondBest = best ? best.error : Infinity;
           best = {
             id: target.id,
             error,
             flipped
           };
         }
-        else if (error < secondError) {
-          secondError = error;
+        else if (error < secondBest) {
+          secondBest = error;
         }
       }
     }
 
     if (!best ||
-        best.error > config.maximumMatchError)
+        best.error > config.maximumMatchError ||
+        secondBest - best.error <
+          config.minimumMatchMargin)
       return null;
 
     return {
-      patternID: best.id,
+      id: best.id,
       score: 1 - best.error,
-      flipped: best.flipped,
-      margin: secondError - best.error
+      flipped: best.flipped
     };
   }
 
@@ -504,21 +470,16 @@
       a[2] * b[2];
   }
 
-  function multiply(a, factor) {
-    return a.map(v => v * factor);
-  }
-
-  function subtract(a, b) {
-    return a.map((v, i) => v - b[i]);
+  function multiply(a, value) {
+    return a.map(x => x * value);
   }
 
   function normalize(a) {
-    const size = Math.sqrt(dot(a, a));
+    const length = Math.sqrt(dot(a, a));
 
-    if (size < 1e-9)
-      return null;
-
-    return multiply(a, 1 / size);
+    return length > 1e-9
+      ? multiply(a, 1 / length)
+      : null;
   }
 
   function cross(a, b) {
@@ -545,30 +506,21 @@
       qz = (m10 - m01) / s;
     }
     else if (m00 > m11 && m00 > m22) {
-      const s = Math.sqrt(
-        1 + m00 - m11 - m22
-      ) * 2;
-
+      const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
       qw = (m21 - m12) / s;
       qx = 0.25 * s;
       qy = (m01 + m10) / s;
       qz = (m02 + m20) / s;
     }
     else if (m11 > m22) {
-      const s = Math.sqrt(
-        1 + m11 - m00 - m22
-      ) * 2;
-
+      const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
       qw = (m02 - m20) / s;
       qx = (m01 + m10) / s;
       qy = 0.25 * s;
       qz = (m12 + m21) / s;
     }
     else {
-      const s = Math.sqrt(
-        1 + m22 - m00 - m11
-      ) * 2;
-
+      const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
       qw = (m10 - m01) / s;
       qx = (m02 + m20) / s;
       qy = (m12 + m21) / s;
@@ -580,39 +532,38 @@
 
   function estimatePose(corners, id, score) {
     const width = config.printedWidthsMeters[id - 1];
-    const halfWidth = width * 0.5;
-    const halfHeight = width;
+    const halfW = width * 0.5;
+    const halfH = width;
 
-    const worldPoints = cv.matFromArray(
+    const from = cv.matFromArray(
       4, 1, cv.CV_32FC2,
       [
-        -halfWidth, halfHeight,
-        halfWidth, halfHeight,
-        halfWidth, -halfHeight,
-        -halfWidth, -halfHeight
+        -halfW, halfH,
+         halfW, halfH,
+         halfW, -halfH,
+        -halfW, -halfH
       ]
     );
 
-    const imagePoints = cv.matFromArray(
+    const to = cv.matFromArray(
       4, 1, cv.CV_32FC2,
       corners.flatMap(p => [p.x, p.y])
     );
 
-    const H = cv.getPerspectiveTransform(
-      worldPoints,
-      imagePoints
-    );
+    const H = cv.getPerspectiveTransform(from, to);
 
     try {
-      const m = H.data64F.length === 9
-        ? H.data64F
-        : H.data32F;
+      const m = H.data64F;
 
-      const fov =
-        config.verticalFovDegrees * Math.PI / 180;
+      if (!m || m.length !== 9)
+        return null;
 
-      const fy = canvas.height /
-        (2 * Math.tan(fov * 0.5));
+      const fy = canvas.height / (
+        2 * Math.tan(
+          config.verticalFovDegrees *
+          Math.PI / 360
+        )
+      );
 
       const fx = fy;
       const cx = canvas.width * 0.5;
@@ -637,7 +588,7 @@
       const na = Math.sqrt(dot(a, a));
       const nb = Math.sqrt(dot(b, b));
 
-      if (na < 1e-9 || nb < 1e-9)
+      if (na < 1e-8 || nb < 1e-8)
         return null;
 
       const lambda = 2 / (na + nb);
@@ -647,17 +598,16 @@
         multiply(a, lambda * sign)
       );
 
-      const rawR2 = multiply(
-        b, lambda * sign
-      );
+      const r2raw = multiply(b, lambda * sign);
 
       if (!r1)
         return null;
 
+      const projection = dot(r2raw, r1);
+
       const r2 = normalize(
-        subtract(
-          rawR2,
-          multiply(r1, dot(r1, rawR2))
+        r2raw.map(
+          (value, i) => value - projection * r1[i]
         )
       );
 
@@ -669,13 +619,10 @@
       if (!r3)
         return null;
 
-      const translation = multiply(
-        c, lambda * sign
-      );
+      const t = multiply(c, lambda * sign);
 
-      if (!Number.isFinite(translation[2]) ||
-          translation[2] <= 0 ||
-          translation[2] > 8)
+      if (!Number.isFinite(t[2]) ||
+          t[2] <= 0 || t[2] > 8)
         return null;
 
       const ux = [r1[0], -r1[1], r1[2]];
@@ -688,38 +635,39 @@
       return {
         patternID: id,
         visible: true,
-        x: translation[0],
-        y: -translation[1],
-        z: translation[2],
+        x: t[0],
+        y: -t[1],
+        z: t[2],
         ...quaternionFromAxes(ux, uy, uz),
         score
       };
     }
     finally {
-      worldPoints.delete();
-      imagePoints.delete();
       H.delete();
+      from.delete();
+      to.delete();
     }
   }
 
-  function scan() {
+  function analyzeFrame() {
     const source = cv.imread(canvas);
     const gray = new cv.Mat();
 
     try {
       cv.cvtColor(
-        source, gray,
+        source,
+        gray,
         cv.COLOR_RGBA2GRAY
       );
 
-      const candidates = getCandidates(gray);
+      const candidates = findCandidates(gray);
       const found = new Map();
 
       state.candidateCount = candidates.length;
       state.scanCount++;
 
       for (const candidate of candidates) {
-        const pixels = warpImage(
+        const pixels = warpCandidate(
           source,
           candidate.corners
         );
@@ -729,60 +677,52 @@
         if (!match)
           continue;
 
-        if (match.margin <
-            config.minimumMatchMargin)
-          continue;
-
-        let corners = candidate.corners;
-
-        if (match.flipped) {
-          corners = [
-            corners[2],
-            corners[3],
-            corners[0],
-            corners[1]
-          ];
-        }
+        const corners = match.flipped
+          ? [
+              candidate.corners[2],
+              candidate.corners[3],
+              candidate.corners[0],
+              candidate.corners[1]
+            ]
+          : candidate.corners;
 
         const pose = estimatePose(
           corners,
-          match.patternID,
+          match.id,
           match.score
         );
 
         if (!pose)
           continue;
 
-        const previous = found.get(match.patternID);
+        const old = found.get(match.id);
 
-        if (!previous ||
-            previous.score < pose.score) {
-          found.set(match.patternID, pose);
-        }
+        if (!old || old.score < pose.score)
+          found.set(match.id, pose);
       }
 
       const now = performance.now();
       state.detections = [...found.keys()];
 
       for (const [id, pose] of found) {
-        sendPose(pose);
-        lastSent.set(id, now);
+        sendToUnity(pose);
+        lastSeen.set(id, now);
       }
 
       for (let id = 1; id <= 8; id++) {
         if (found.has(id))
           continue;
 
-        const previous = lastSent.get(id);
+        const previous = lastSeen.get(id);
 
         if (previous !== undefined &&
-            now - previous > 550) {
-          sendPose({
+            now - previous > 1800) {
+          sendToUnity({
             patternID: id,
             visible: false
           });
 
-          lastSent.delete(id);
+          lastSeen.delete(id);
         }
       }
     }
@@ -792,121 +732,201 @@
     }
   }
 
-  function drawVideoFrame() {
+  function captureFrame() {
     const factor = Math.min(
       1,
       config.scanWidth / video.videoWidth
     );
 
-    const width = Math.max(
-      1,
-      Math.round(video.videoWidth * factor)
+    const w = Math.max(
+      1, Math.round(video.videoWidth * factor)
     );
 
-    const height = Math.max(
-      1,
-      Math.round(video.videoHeight * factor)
+    const h = Math.max(
+      1, Math.round(video.videoHeight * factor)
     );
 
-    if (canvas.width !== width)
-      canvas.width = width;
+    if (canvas.width !== w)
+      canvas.width = w;
 
-    if (canvas.height !== height)
-      canvas.height = height;
+    if (canvas.height !== h)
+      canvas.height = h;
 
     context.save();
 
     if (config.mirrorVideo) {
-      context.translate(width, 0);
+      context.translate(w, 0);
       context.scale(-1, 1);
     }
 
     context.drawImage(
-      video, 0, 0, width, height
+      video, 0, 0, w, h
     );
 
     context.restore();
   }
 
-  function frame(timestamp) {
-    if (!running)
+  function scheduleNextScan() {
+    if (!scanning)
       return;
 
-    requestAnimationFrame(frame);
+    scanTimer = setTimeout(
+      scanOnce,
+      config.scanIntervalMs
+    );
+  }
 
-    if (!video || video.readyState < 2)
+  function scanOnce() {
+    if (!scanning || scanBusy)
       return;
 
-    if (timestamp - lastScan <
-        config.scanIntervalMs)
+    if (!video ||
+        video.readyState < 2 ||
+        video.videoWidth < 1) {
+      scheduleNextScan();
       return;
+    }
 
-    lastScan = timestamp;
+    scanBusy = true;
+    state.stage = "Scanning";
+
+    const startTime = performance.now();
 
     try {
-      drawVideoFrame();
-      scan();
+      captureFrame();
+      analyzeFrame();
+
+      state.lastScanDurationMs =
+        Math.round(performance.now() - startTime);
+
       state.lastError = "";
+
+      if (state.lastScanDurationMs > 200)
+        log("Slow scan:", state.lastScanDurationMs, "ms");
     }
-    catch (e) {
-      state.lastError = String(e);
-      console.error("[ManifestoPattern] Scan:", e);
+    catch (error) {
+      state.lastError = String(error);
+      state.stage = "Scan error";
+      console.error("[PatternTracker]", error);
+    }
+    finally {
+      scanBusy = false;
+      scheduleNextScan();
     }
   }
 
-  async function start() {
-    if (running)
+  async function initialize() {
+    if (initialized)
       return;
 
-    running = true;
+    if (initializing)
+      return initializing;
 
-    try {
+    initializing = (async () => {
+      state.stage = "Initializing OpenCV";
+      state.lastError = "";
+
       cv = await waitForOpenCV();
       state.opencvReady = true;
+
+      await delay(100);
 
       await loadTargets();
 
       canvas = document.createElement("canvas");
+
       context = canvas.getContext("2d", {
         willReadFrequently: true
       });
 
+      if (!context)
+        throw new Error("Cannot create scan canvas");
+
       video = await waitForVideo();
-
       state.videoReady = true;
-      state.ready = true;
 
-      log("Ready. PNG targets:", targets.length);
-      requestAnimationFrame(frame);
+      initialized = true;
+      state.ready = true;
+      state.stage = "Ready - scan paused";
+
+      log("Initialized. 8 PNG targets ready.");
+    })();
+
+    try {
+      await initializing;
     }
-    catch (e) {
-      state.lastError = String(e);
-      running = false;
-      console.error("[ManifestoPattern] Initialization:", e);
+    catch (error) {
+      state.lastError = String(error);
+      state.stage = "Initialization failed";
+      console.error("[PatternTracker]", error);
+      throw error;
     }
+    finally {
+      initializing = null;
+    }
+  }
+
+  async function start() {
+    await initialize();
+
+    if (config.manualScanStart) {
+      state.stage = "Ready - press Restart Scan";
+      return;
+    }
+
+    beginScanning();
+  }
+
+  function beginScanning() {
+    if (!initialized || scanning)
+      return;
+
+    scanning = true;
+    state.scanning = true;
+    state.stage = "Scanning";
+
+    clearTimeout(scanTimer);
+    scheduleNextScan();
+
+    log("Low-load scanning enabled.");
+  }
+
+  function stop() {
+    scanning = false;
+    state.scanning = false;
+    state.stage = initialized ? "Paused" : "Not started";
+
+    clearTimeout(scanTimer);
+    scanTimer = null;
+
+    for (const id of lastSeen.keys()) {
+      sendToUnity({
+        patternID: id,
+        visible: false
+      });
+    }
+
+    lastSeen.clear();
+    state.detections = [];
+  }
+
+  async function restart() {
+    if (!initialized) {
+      await initialize();
+    }
+
+    stop();
+    await delay(100);
+    beginScanning();
   }
 
   window.ManifestoPatternTracker = {
     config,
     start,
-    stop() {
-      running = false;
-      state.ready = false;
-    },
-    restart() {
-      running = false;
-      state.ready = false;
-      setTimeout(start, 100);
-    }
+    stop,
+    restart,
+    beginScanning
   };
 
-  if (document.readyState === "loading") {
-    document.addEventListener(
-      "DOMContentLoaded", start,
-      { once: true }
-    );
-  }
-  else {
-    start();
-  }
+  state.stage = "Script loaded";
 })();
