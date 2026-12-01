@@ -9,24 +9,22 @@
     printedHeightMeters: 0.20,
 
     scanWidth: 192,
-    scanIntervalMs: 900,
-    targetWidth: 96,
-    targetHeight: 192,
+    scanIntervalMs: 950,
+    portraitWidths: [28, 40, 56, 80, 108],
+    landscapeHeights: [28, 40, 56, 76],
+    positionStepFactor: 0.45,
 
-    coarseColumns: 7,
-    coarseRows: 14,
-    fineColumns: 13,
-    fineRows: 26,
+    sampleColumns: 9,
+    sampleRows: 18,
 
-    portraitWidths: [32, 46, 64, 88, 116],
-    landscapeHeights: [26, 38, 54, 72],
-    positionStepFactor: 0.35,
+    maximumColorError: 0.19,
+    minimumColorCoverage: 0.72,
+    minimumColorFraction: 0.12,
+    minimumConfidenceMargin: 0.025,
 
-    coarseErrorLimit: 0.38,
-    maximumMatchError: 0.23,
-    minimumMatchMargin: 0.018,
-    maximumDetections: 8,
-    detectionHoldMs: 2400,
+    confirmationFrames: 2,
+    lostTimeoutMs: 2800,
+    maxDetectedPatterns: 8,
 
     verticalFovDegrees: 60,
     mirrorVideo: false,
@@ -47,7 +45,8 @@
     detections: [],
     lastScanDurationMs: 0,
     stage: "Not started",
-    lastError: ""
+    lastError: "",
+    bestMatch: "None"
   };
 
   window.ManifestoPatternStatus = state;
@@ -61,7 +60,7 @@
   let scanning = false;
   let scanToken = 0;
 
-  const lastDetected = new Map();
+  const tracks = new Map();
 
   function log(...args) {
     if (config.debug)
@@ -72,118 +71,161 @@
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
-  function loadImage(src) {
+  function loadImage(url) {
     return new Promise((resolve, reject) => {
-      const image = new Image();
-
-      image.onload = () => resolve(image);
-      image.onerror = () => reject(
-        new Error("Failed to load " + src)
-      );
-
-      image.src = src;
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Cannot load " + url));
+      img.src = url;
     });
   }
 
-  function getSamples(pixels, width, height, cols, rows) {
-    const result = [];
+  function colorDistance(a, b) {
+    const dr = a[0] - b[0];
+    const dg = a[1] - b[1];
+    const db = a[2] - b[2];
 
-    for (let y = 0; y < rows; y++) {
-      for (let x = 0; x < cols; x++) {
-        const u = (x + 0.5) / cols;
-        const v = (y + 0.5) / rows;
+    return Math.sqrt(dr * dr + dg * dg + db * db) / 441.673;
+  }
 
-        const px = Math.min(width - 1, Math.floor(u * width));
-        const py = Math.min(height - 1, Math.floor(v * height));
-        const index = (py * width + px) * 4;
+  function nearestColor(pixel, centers) {
+    const d0 = colorDistance(pixel, centers[0]);
+    const d1 = colorDistance(pixel, centers[1]);
 
-        result.push({
-          u,
-          v,
-          r: pixels[index],
-          g: pixels[index + 1],
-          b: pixels[index + 2]
-        });
+    return d0 <= d1 ? 0 : 1;
+  }
+
+  function createPalette(pixels) {
+    const colors = [];
+
+    for (let i = 0; i < pixels.length; i += 52) {
+      colors.push([
+        pixels[i],
+        pixels[i + 1],
+        pixels[i + 2]
+      ]);
+    }
+
+    if (colors.length === 0)
+      throw new Error("Empty PNG image");
+
+    let dark = colors[0];
+    let bright = colors[0];
+
+    function brightness(c) {
+      return c[0] * 0.2126 +
+        c[1] * 0.7152 +
+        c[2] * 0.0722;
+    }
+
+    for (const color of colors) {
+      if (brightness(color) < brightness(dark))
+        dark = color;
+
+      if (brightness(color) > brightness(bright))
+        bright = color;
+    }
+
+    let centers = [[...dark], [...bright]];
+
+    for (let iteration = 0; iteration < 10; iteration++) {
+      const sums = [
+        [0, 0, 0],
+        [0, 0, 0]
+      ];
+
+      const counts = [0, 0];
+
+      for (const color of colors) {
+        const id = nearestColor(color, centers);
+
+        counts[id]++;
+
+        for (let k = 0; k < 3; k++)
+          sums[id][k] += color[k];
+      }
+
+      for (let id = 0; id < 2; id++) {
+        if (!counts[id])
+          continue;
+
+        centers[id] = sums[id].map(
+          value => value / counts[id]
+        );
       }
     }
 
-    return result;
+    const counts = [0, 0];
+
+    for (const color of colors)
+      counts[nearestColor(color, centers)]++;
+
+    const fractions = counts.map(
+      count => count / colors.length
+    );
+
+    return { centers, fractions };
   }
 
   async function loadTargets() {
     state.stage = "Loading PNG targets";
 
     const referenceCanvas = document.createElement("canvas");
-    referenceCanvas.width = config.targetWidth;
-    referenceCanvas.height = config.targetHeight;
+    referenceCanvas.width = 96;
+    referenceCanvas.height = 192;
 
-    const referenceContext = referenceCanvas.getContext("2d", {
+    const ctx = referenceCanvas.getContext("2d", {
       willReadFrequently: true
     });
 
-    if (!referenceContext)
-      throw new Error("Cannot create reference canvas");
+    if (!ctx)
+      throw new Error("Reference canvas unavailable");
 
     const loaded = [];
 
     for (let id = 1; id <= config.patternCount; id++) {
-      const filename = "Page_" + id + ".png";
       const image = await loadImage(
-        config.patternFolder + filename
+        config.patternFolder + "Page_" + id + ".png"
       );
 
-      referenceContext.clearRect(
-        0, 0,
-        config.targetWidth,
-        config.targetHeight
-      );
+      ctx.clearRect(0, 0, 96, 192);
+      ctx.drawImage(image, 0, 0, 96, 192);
 
-      referenceContext.drawImage(
-        image, 0, 0,
-        config.targetWidth,
-        config.targetHeight
-      );
-
-      const pixels = referenceContext.getImageData(
-        0, 0,
-        config.targetWidth,
-        config.targetHeight
+      const pixels = ctx.getImageData(
+        0, 0, 96, 192
       ).data;
+
+      const palette = createPalette(pixels);
 
       loaded.push({
         id,
-        coarse: getSamples(
-          pixels,
-          config.targetWidth,
-          config.targetHeight,
-          config.coarseColumns,
-          config.coarseRows
-        ),
-        fine: getSamples(
-          pixels,
-          config.targetWidth,
-          config.targetHeight,
-          config.fineColumns,
-          config.fineRows
-        )
+        centers: palette.centers,
+        fractions: palette.fractions
       });
 
       state.targetsLoaded = loaded.length;
+
+      log(
+        "Page", id,
+        "palette:", palette.centers.map(
+          c => c.map(v => Math.round(v))
+        )
+      );
+
       await delay(0);
     }
 
     targets = loaded;
   }
 
-  function getVideo() {
-    const element = document.getElementById("camera");
+  function findVideo() {
+    const v = document.getElementById("camera");
 
-    if (element &&
-        element.readyState >= 2 &&
-        element.videoWidth > 0 &&
-        element.videoHeight > 0) {
-      return element;
-    }
+    if (v &&
+        v.readyState >= 2 &&
+        v.videoWidth > 0 &&
+        v.videoHeight > 0)
+      return v;
 
     return null;
   }
@@ -192,17 +234,15 @@
     state.stage = "Waiting for camera";
 
     for (let i = 0; i < 120; i++) {
-      const element = getVideo();
+      const result = findVideo();
 
-      if (element)
-        return element;
+      if (result)
+        return result;
 
       await delay(250);
     }
 
-    throw new Error(
-      "Camera not ready. Press Start Camera first."
-    );
+    throw new Error("Camera is not ready");
   }
 
   async function initialize() {
@@ -213,8 +253,8 @@
       return initializing;
 
     initializing = (async () => {
-      state.stage = "Initializing Canvas";
       state.lastError = "";
+      state.stage = "Initializing color classifier";
 
       canvas = document.createElement("canvas");
       context = canvas.getContext("2d", {
@@ -222,27 +262,26 @@
       });
 
       if (!context)
-        throw new Error("Canvas 2D is unavailable");
+        throw new Error("Canvas 2D unavailable");
 
       await loadTargets();
 
       video = await waitForVideo();
-      state.videoReady = true;
 
-      initialized = true;
+      state.videoReady = true;
       state.ready = true;
+      initialized = true;
       state.stage = "Ready";
 
-      log("Initialized without OpenCV.");
+      log("Eight PNG color signatures loaded.");
     })();
 
     try {
       await initializing;
     }
     catch (error) {
-      state.stage = "Initialization failed";
       state.lastError = String(error);
-      console.error("[ManifestoPattern]", error);
+      state.stage = "Initialization failed";
       throw error;
     }
     finally {
@@ -267,7 +306,7 @@
       return true;
     }
     catch (error) {
-      state.lastError = "Unity: " + String(error);
+      state.lastError = "Unity message: " + String(error);
       return false;
     }
   }
@@ -278,160 +317,174 @@
       config.scanWidth / video.videoWidth
     );
 
-    const width = Math.max(
-      1,
-      Math.round(video.videoWidth * factor)
+    const w = Math.max(
+      1, Math.round(video.videoWidth * factor)
     );
 
-    const height = Math.max(
-      1,
-      Math.round(video.videoHeight * factor)
+    const h = Math.max(
+      1, Math.round(video.videoHeight * factor)
     );
 
-    if (canvas.width !== width)
-      canvas.width = width;
+    if (canvas.width !== w)
+      canvas.width = w;
 
-    if (canvas.height !== height)
-      canvas.height = height;
+    if (canvas.height !== h)
+      canvas.height = h;
 
     context.save();
 
     if (config.mirrorVideo) {
-      context.translate(width, 0);
+      context.translate(w, 0);
       context.scale(-1, 1);
     }
 
-    context.drawImage(
-      video,
-      0, 0,
-      width, height
-    );
-
+    context.drawImage(video, 0, 0, w, h);
     context.restore();
 
     return context.getImageData(
-      0, 0, width, height
+      0, 0, w, h
     );
-  }
-
-  function mapSample(sample, candidate) {
-    const u = sample.u;
-    const v = sample.v;
-
-    let x, y;
-
-    switch (candidate.rotation) {
-      case 1:
-        x = 1 - v;
-        y = u;
-        break;
-
-      case 2:
-        x = 1 - u;
-        y = 1 - v;
-        break;
-
-      case 3:
-        x = v;
-        y = 1 - u;
-        break;
-
-      default:
-        x = u;
-        y = v;
-        break;
-    }
-
-    return {
-      x: candidate.x + x * candidate.width,
-      y: candidate.y + y * candidate.height
-    };
-  }
-
-  function compareCandidate(frame, candidate, samples, stopAt) {
-    const pixels = frame.data;
-    const width = frame.width;
-    const height = frame.height;
-
-    let error = 0;
-    let count = 0;
-
-    for (const sample of samples) {
-      const point = mapSample(sample, candidate);
-
-      const x = Math.round(point.x);
-      const y = Math.round(point.y);
-
-      if (x < 0 || y < 0 ||
-          x >= width || y >= height)
-        return Infinity;
-
-      const index = (y * width + x) * 4;
-
-      const dr = Math.abs(pixels[index] - sample.r);
-      const dg = Math.abs(pixels[index + 1] - sample.g);
-      const db = Math.abs(pixels[index + 2] - sample.b);
-
-      error += dr + dg + db;
-      count += 3;
-
-      if (count >= 36 &&
-          error / (count * 255) > stopAt + 0.18)
-        return Infinity;
-    }
-
-    return error / Math.max(1, count * 255);
   }
 
   function createCandidates(frame) {
     const list = [];
-    const width = frame.width;
-    const height = frame.height;
 
-    for (const shortSide of config.portraitWidths) {
-      const w = shortSide;
-      const h = shortSide * 2;
-
-      if (w > width || h > height)
-        continue;
+    function append(width, height) {
+      if (width > frame.width ||
+          height > frame.height)
+        return;
 
       const step = Math.max(
-        9,
-        Math.round(shortSide * config.positionStepFactor)
+        10,
+        Math.round(
+          Math.min(width, height) *
+          config.positionStepFactor
+        )
       );
 
-      for (let y = 0; y <= height - h; y += step) {
-        for (let x = 0; x <= width - w; x += step) {
-          list.push({ x, y, width: w, height: h, rotation: 0 });
-          list.push({ x, y, width: w, height: h, rotation: 2 });
+      for (let y = 0; y <= frame.height - height; y += step) {
+        for (let x = 0; x <= frame.width - width; x += step) {
+          list.push({ x, y, width, height });
         }
       }
     }
 
-    for (const shortSide of config.landscapeHeights) {
-      const w = shortSide * 2;
-      const h = shortSide;
+    for (const width of config.portraitWidths)
+      append(width, width * 2);
 
-      if (w > width || h > height)
-        continue;
-
-      const step = Math.max(
-        9,
-        Math.round(shortSide * config.positionStepFactor)
-      );
-
-      for (let y = 0; y <= height - h; y += step) {
-        for (let x = 0; x <= width - w; x += step) {
-          list.push({ x, y, width: w, height: h, rotation: 1 });
-          list.push({ x, y, width: w, height: h, rotation: 3 });
-        }
-      }
-    }
+    for (const height of config.landscapeHeights)
+      append(height * 2, height);
 
     return list;
   }
 
-  function rectangleOverlap(a, b) {
+  function sampleRegion(frame, rect) {
+    const pixels = frame.data;
+    const samples = [];
+
+    const cols = config.sampleColumns;
+    const rows = config.sampleRows;
+
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const x = Math.min(
+          frame.width - 1,
+          Math.floor(
+            rect.x +
+            (col + 0.5) / cols * rect.width
+          )
+        );
+
+        const y = Math.min(
+          frame.height - 1,
+          Math.floor(
+            rect.y +
+            (row + 0.5) / rows * rect.height
+          )
+        );
+
+        const index = (y * frame.width + x) * 4;
+
+        samples.push([
+          pixels[index],
+          pixels[index + 1],
+          pixels[index + 2]
+        ]);
+      }
+    }
+
+    return samples;
+  }
+
+  function scorePalette(samples, target) {
+    let totalError = 0;
+    let matched = 0;
+    const counts = [0, 0];
+
+    for (const color of samples) {
+      const d0 = colorDistance(color, target.centers[0]);
+      const d1 = colorDistance(color, target.centers[1]);
+
+      const id = d0 <= d1 ? 0 : 1;
+      const error = Math.min(d0, d1);
+
+      counts[id]++;
+      totalError += error;
+
+      if (error < 0.22)
+        matched++;
+    }
+
+    const total = Math.max(1, samples.length);
+    const fraction0 = counts[0] / total;
+    const fraction1 = counts[1] / total;
+    const coverage = matched / total;
+
+    if (fraction0 < config.minimumColorFraction ||
+        fraction1 < config.minimumColorFraction)
+      return null;
+
+    if (coverage < config.minimumColorCoverage)
+      return null;
+
+    const averageError = totalError / total;
+
+    const fractionError =
+      Math.abs(fraction0 - target.fractions[0]) +
+      Math.abs(fraction1 - target.fractions[1]);
+
+    const score = averageError + fractionError * 0.045;
+
+    return {
+      score,
+      averageError,
+      coverage,
+      fraction0,
+      fraction1
+    };
+  }
+
+  function classify(samples) {
+    const ranked = [];
+
+    for (const target of targets) {
+      const result = scorePalette(samples, target);
+
+      if (!result)
+        continue;
+
+      ranked.push({
+        id: target.id,
+        ...result
+      });
+    }
+
+    ranked.sort((a, b) => a.score - b.score);
+
+    return ranked;
+  }
+
+  function overlap(a, b) {
     const left = Math.max(a.x, b.x);
     const top = Math.max(a.y, b.y);
 
@@ -457,7 +510,7 @@
     return union > 0 ? intersection / union : 0;
   }
 
-  function estimatePose(candidate, frame, id, score) {
+  function estimatePose(rect, frame, id, confidence) {
     const fy = frame.height / (
       2 * Math.tan(
         config.verticalFovDegrees * Math.PI / 360
@@ -465,23 +518,25 @@
     );
 
     const fx = fy;
-    const portrait = candidate.rotation % 2 === 0;
+    const portrait = rect.height >= rect.width;
 
-    const observedShortSide = portrait
-      ? candidate.width
-      : candidate.height;
+    const shortSidePixels = portrait
+      ? rect.width
+      : rect.height;
 
-    const physicalWidth = config.printedWidthMeters;
-    const z = fx * physicalWidth /
-      Math.max(1, observedShortSide);
+    const z = fx * config.printedWidthMeters /
+      Math.max(1, shortSidePixels);
 
-    const cx = candidate.x + candidate.width * 0.5;
-    const cy = candidate.y + candidate.height * 0.5;
+    const centerX = rect.x + rect.width * 0.5;
+    const centerY = rect.y + rect.height * 0.5;
 
-    const x = (cx - frame.width * 0.5) * z / fx;
-    const y = -(cy - frame.height * 0.5) * z / fy;
+    const x =
+      (centerX - frame.width * 0.5) * z / fx;
 
-    const angle = -candidate.rotation * Math.PI * 0.5;
+    const y =
+      -(centerY - frame.height * 0.5) * z / fy;
+
+    const angle = portrait ? 0 : -Math.PI * 0.5;
 
     return {
       patternID: id,
@@ -493,139 +548,209 @@
       qy: 0,
       qz: Math.sin(angle * 0.5),
       qw: Math.cos(angle * 0.5),
-      score
+      score: confidence
     };
   }
 
-  async function analyzeFrame(frame, token) {
+  function getTrack(id) {
+    if (!tracks.has(id)) {
+      tracks.set(id, {
+        hits: 0,
+        confirmed: false,
+        lastSeen: 0,
+        lastRect: null,
+        bestScore: 1
+      });
+    }
+
+    return tracks.get(id);
+  }
+
+  function sameLocation(a, b) {
+    if (!a || !b)
+      return true;
+
+    const ax = a.x + a.width * 0.5;
+    const ay = a.y + a.height * 0.5;
+    const bx = b.x + b.width * 0.5;
+    const by = b.y + b.height * 0.5;
+
+    const distance = Math.hypot(ax - bx, ay - by);
+    const tolerance = Math.max(
+      35,
+      Math.min(a.width, a.height) * 0.8
+    );
+
+    return distance <= tolerance;
+  }
+
+  function publish(results, frame) {
+    const now = performance.now();
+    const visibleIDs = [];
+
+    for (const result of results) {
+      const track = getTrack(result.id);
+
+      if (!sameLocation(track.lastRect, result)) {
+        track.hits = 0;
+        track.confirmed = false;
+      }
+
+      track.hits++;
+      track.lastSeen = now;
+      track.lastRect = result;
+      track.bestScore = result.score;
+
+      if (track.hits < config.confirmationFrames)
+        continue;
+
+      track.confirmed = true;
+      visibleIDs.push(result.id);
+
+      const confidence = Math.max(
+        0,
+        Math.min(1, 1 - result.score)
+      );
+
+      sendToUnity(
+        estimatePose(
+          result,
+          frame,
+          result.id,
+          confidence
+        )
+      );
+    }
+
+    for (const [id, track] of tracks) {
+      const detectedThisFrame = results.some(
+        result => result.id === id
+      );
+
+      if (detectedThisFrame)
+        continue;
+
+      track.hits = 0;
+
+      if (now - track.lastSeen <
+          config.lostTimeoutMs)
+        continue;
+
+      if (track.confirmed) {
+        sendToUnity({
+          patternID: id,
+          visible: false
+        });
+      }
+
+      tracks.delete(id);
+    }
+
+    state.detections = [...tracks.entries()]
+      .filter(([, track]) => track.confirmed &&
+        now - track.lastSeen < config.lostTimeoutMs)
+      .map(([id]) => id);
+
+    state.detections.sort((a, b) => a - b);
+  }
+
+  async function analyze(frame, token) {
     const candidates = createCandidates(frame);
-    const bestResults = new Map();
+    const winners = new Map();
 
     state.candidateCount = candidates.length;
+    state.bestMatch = "None";
+
+    let globalBest = null;
 
     for (let i = 0; i < candidates.length; i++) {
       if (!scanning || token !== scanToken)
         return [];
 
       const candidate = candidates[i];
+      const samples = sampleRegion(frame, candidate);
+      const ranking = classify(samples);
 
-      let bestID = -1;
-      let bestError = Infinity;
-      let secondError = Infinity;
+      if (ranking.length === 0)
+        continue;
 
-      for (const target of targets) {
-        const coarseError = compareCandidate(
-          frame,
-          candidate,
-          target.coarse,
-          config.coarseErrorLimit
-        );
+      const best = ranking[0];
+      const second = ranking.length > 1
+        ? ranking[1]
+        : null;
 
-        if (coarseError > config.coarseErrorLimit)
-          continue;
+      if (!globalBest || best.score < globalBest.score)
+        globalBest = { id: best.id, score: best.score };
 
-        const fineError = compareCandidate(
-          frame,
-          candidate,
-          target.fine,
-          config.maximumMatchError
-        );
+      if (best.score > config.maximumColorError)
+        continue;
 
-        if (fineError < bestError) {
-          secondError = bestError;
-          bestError = fineError;
-          bestID = target.id;
-        }
-        else if (fineError < secondError) {
-          secondError = fineError;
-        }
-      }
+      if (second &&
+          second.score - best.score <
+          config.minimumConfidenceMargin)
+        continue;
 
-      if (bestID > 0 &&
-          bestError <= config.maximumMatchError &&
-          secondError - bestError >= config.minimumMatchMargin)
-      {
-        const result = {
-          ...candidate,
-          id: bestID,
-          error: bestError,
-          score: 1 - bestError
-        };
+      const result = {
+        ...candidate,
+        id: best.id,
+        score: best.score,
+        coverage: best.coverage
+      };
 
-        const old = bestResults.get(bestID);
+      const previous = winners.get(best.id);
 
-        if (!old || result.error < old.error)
-          bestResults.set(bestID, result);
-      }
+      if (!previous || result.score < previous.score)
+        winners.set(best.id, result);
 
       if (i % 24 === 0)
         await delay(0);
     }
 
-    const sorted = [...bestResults.values()].sort(
-      (a, b) => a.error - b.error
+    if (globalBest) {
+      state.bestMatch =
+        "Page " + globalBest.id +
+        " / Error " + globalBest.score.toFixed(3);
+    }
+
+    const sorted = [...winners.values()].sort(
+      (a, b) => a.score - b.score
     );
 
     const selected = [];
 
-    for (const candidate of sorted) {
+    for (const result of sorted) {
       if (selected.some(existing =>
-        rectangleOverlap(existing, candidate) > 0.4))
+        overlap(existing, result) > 0.25))
         continue;
 
-      selected.push(candidate);
+      selected.push(result);
 
-      if (selected.length >= config.maximumDetections)
+      if (selected.length >= config.maxDetectedPatterns)
         break;
     }
 
     return selected;
   }
 
-  function publishDetections(results, frame) {
-    const now = performance.now();
-    state.detections = results.map(r => r.id);
+  function captureDebugStatus() {
+    if (!config.debug)
+      return;
 
-    for (const result of results) {
-      const pose = estimatePose(
-        result,
-        frame,
-        result.id,
-        result.score
-      );
-
-      sendToUnity(pose);
-      lastDetected.set(result.id, now);
-    }
-
-    for (let id = 1; id <= 8; id++) {
-      if (state.detections.includes(id))
-        continue;
-
-      const last = lastDetected.get(id);
-
-      if (last !== undefined &&
-          now - last > config.detectionHoldMs)
-      {
-        sendToUnity({
-          patternID: id,
-          visible: false
-        });
-
-        lastDetected.delete(id);
-      }
-    }
+    log(
+      "Scan:", state.scanCount,
+      "Best:", state.bestMatch,
+      "Confirmed:", state.detections
+    );
   }
 
   async function scanLoop(token) {
     while (scanning && token === scanToken) {
-      const start = performance.now();
+      const startTime = performance.now();
 
       try {
         if (!video ||
             video.readyState < 2 ||
-            video.videoWidth < 1)
-        {
+            video.videoWidth < 1) {
           state.stage = "Waiting for video";
           await delay(300);
           continue;
@@ -634,23 +759,23 @@
         state.stage = "Scanning";
 
         const frame = captureFrame();
-        const results = await analyzeFrame(frame, token);
+        const results = await analyze(frame, token);
 
         if (!scanning || token !== scanToken)
           break;
 
-        publishDetections(results, frame);
+        publish(results, frame);
 
         state.scanCount++;
         state.lastScanDurationMs =
-          Math.round(performance.now() - start);
+          Math.round(performance.now() - startTime);
 
         state.lastError = "";
+        captureDebugStatus();
       }
       catch (error) {
         state.lastError = String(error);
         state.stage = "Scan error";
-
         console.error("[ManifestoPattern]", error);
       }
 
@@ -670,10 +795,7 @@
     state.scanning = true;
     state.stage = "Scanning";
 
-    const token = scanToken;
-    scanLoop(token);
-
-    log("Canvas scanner started.");
+    scanLoop(scanToken);
   }
 
   function stop() {
@@ -683,14 +805,16 @@
     state.scanning = false;
     state.stage = initialized ? "Paused" : "Not started";
 
-    for (const id of lastDetected.keys()) {
-      sendToUnity({
-        patternID: id,
-        visible: false
-      });
+    for (const [id, track] of tracks) {
+      if (track.confirmed) {
+        sendToUnity({
+          patternID: id,
+          visible: false
+        });
+      }
     }
 
-    lastDetected.clear();
+    tracks.clear();
     state.detections = [];
   }
 
@@ -700,12 +824,41 @@
     await start();
   }
 
+  function testPage(id) {
+    if (!Number.isInteger(id) || id < 1 || id > 8)
+      return;
+
+    const pose = {
+      patternID: id,
+      visible: true,
+      x: 0,
+      y: 0,
+      z: 0.75,
+      qx: 0,
+      qy: 0,
+      qz: 0,
+      qw: 1,
+      score: 1
+    };
+
+    sendToUnity(pose);
+    log("Simulated Page", id);
+  }
+
   window.ManifestoPatternTracker = {
     config,
     state,
     start,
     stop,
-    restart
+    restart,
+    testPage,
+    getPalettes: () => targets.map(
+      target => ({
+        id: target.id,
+        centers: target.centers,
+        fractions: target.fractions
+      })
+    )
   };
 
   state.stage = "Script loaded";
